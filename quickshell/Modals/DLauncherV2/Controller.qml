@@ -416,6 +416,13 @@ Item {
             defaultViewMode: "list"
         },
         {
+            id: "actions",
+            title: I18n.tr("Actions"),
+            icon: "bolt",
+            priority: 2.2,
+            defaultViewMode: "list"
+        },
+        {
             id: "settings",
             title: I18n.tr("Settings", "settings window title"),
             icon: "settings",
@@ -626,7 +633,13 @@ Item {
     property var _lastAppItems: []
     property string _lastPhase1Query: ""
     property var _lastSettingsItems: []
+    property var _lastActionItems: []
     property var _lastClipboardItems: []
+    property bool _actionsPromoted: false
+    property var _actionIndex: ({
+            "revision": -1,
+            "entries": []
+        })
     property var _lastPluginItems: ({})
     property var _lastPluginOrder: []
     property string _lastPluginQuery: ""
@@ -2218,16 +2231,80 @@ Item {
     }
 
     function appendSharedAllResults(allItems, query) {
-        if (!query || query.length < 2)
+        if (!query || query.length < 2) {
+            _lastSettingsItems = [];
+            _lastActionItems = [];
+            _lastClipboardItems = [];
+            _actionsPromoted = false;
             return;
+        }
         var settingsItems = _settingsSharedItems(query);
+        var actionItems = _lexicalActionItems(query);
         var clipboardItems = _clipboardSharedItems(query);
         for (var i = 0; i < settingsItems.length; i++)
             allItems.push(settingsItems[i]);
+        for (var a = 0; a < actionItems.length; a++)
+            allItems.push(actionItems[a]);
         for (var j = 0; j < clipboardItems.length; j++)
             allItems.push(clipboardItems[j]);
         _lastSettingsItems = settingsItems;
+        _lastActionItems = actionItems;
         _lastClipboardItems = clipboardItems;
+        _actionsPromoted = Scorer.actionsConfident(actionItems, Scorer.bestTextScore(_lastAppItems, query), query);
+    }
+
+    function _actionEntries() {
+        if (_actionIndex.revision === ActionCatalogService.revision)
+            return _actionIndex.entries;
+        var entries = ActionCatalogService.items || [];
+        _actionIndex = {
+            "revision": ActionCatalogService.revision,
+            "entries": entries
+        };
+        return entries;
+    }
+
+    function _actionItem(entry) {
+        var state = ActionCatalogService.stateText(entry.id);
+        return Transform.transformActionItem(entry, state ? I18n.tr("Current: %1").arg(state) : "", I18n.tr("Apply"), I18n.tr("Action"));
+    }
+
+    function _lexicalActionItems(query) {
+        var entries = _actionEntries();
+        var prepared = Scorer.prepareQuery(query);
+        var stripped = String(query || "").replace(/\d+(?:[.,]\d+)?\s*%?/g, "").replace(/\s+/g, " ").trim();
+        var preparedBase = stripped.length >= 2 && stripped.toLowerCase() !== prepared.lower ? Scorer.prepareQuery(stripped) : null;
+        var matched = [];
+        for (var i = 0; i < entries.length; i++) {
+            var candidate = {
+                "name": entries[i].title || "",
+                "keywords": entries[i].keywords || [],
+                "type": "action"
+            };
+            var textScore = Scorer.textScore(candidate, prepared);
+            if (textScore === 0 && preparedBase && entries[i].params && entries[i].params.length > 0)
+                textScore = Scorer.textScore(candidate, preparedBase);
+            if (textScore >= Scorer.minActionScore && ActionCatalogService.available(entries[i].id))
+                matched.push({
+                    "entry": entries[i],
+                    "score": textScore,
+                    "order": i
+                });
+        }
+        matched.sort(function (a, b) {
+            return b.score - a.score || a.order - b.order;
+        });
+        return matched.slice(0, 8).map(function (match) {
+            return _actionItem(match.entry);
+        });
+    }
+
+    function _recordActionUsage(item) {
+        AppUsageHistoryData.addAppUsage({
+            "id": "action:" + item.data.actionId,
+            "name": item.name,
+            "icon": item.icon
+        });
     }
 
     function _settingsSharedItems(query) {
@@ -2266,6 +2343,8 @@ Item {
         var phase1 = _lastAppItems.slice();
         for (var i = 0; i < _lastSettingsItems.length; i++)
             phase1.push(_lastSettingsItems[i]);
+        for (var a = 0; a < _lastActionItems.length; a++)
+            phase1.push(_lastActionItems[a]);
         for (var j = 0; j < fresh.length; j++)
             phase1.push(fresh[j]);
         if (_pluginPhasePending) {
@@ -2492,6 +2571,9 @@ Item {
             var virtualId = baseDefs[d].id === "settings" ? "dms_settings_search" : baseDefs[d].id === "clipboard" ? "dms_clipboard_search" : "";
             if (virtualId && orderMap[virtualId] !== undefined)
                 baseDefs[d].priority = 2.6 + orderMap[virtualId] * 0.01;
+            // Promote actions above applications only for unambiguous non-short matches.
+            if (baseDefs[d].id === "actions" && _actionsPromoted)
+                baseDefs[d].priority = 1.5;
         }
 
         for (var i = 0; i < items.length; i++) {
@@ -2564,6 +2646,12 @@ Item {
     }
 
     function getFrecencyForItem(item) {
+        if (item.type === "action") {
+            var action = (AppUsageHistoryData.appUsageRanking || {})["action:" + item.data?.actionId];
+            return {
+                usageCount: action?.usageCount || 0
+            };
+        }
         if (item.type !== "app")
             return null;
 
@@ -3137,6 +3225,12 @@ Item {
             break;
         case "setting":
             AppSearchService.executeBuiltInLauncherItem(item.data);
+            break;
+        case "action":
+            // Keep the launcher open when an action refuses to run (e.g. missing value).
+            if (!ActionCatalogService.execute(item.data.actionId, searchQuery))
+                return;
+            _recordActionUsage(item);
             break;
         case "clipboard":
             var shouldPaste = isKeyboard ? SettingsData.clipboardEnterToPaste : SettingsData.clipboardClickToPaste;

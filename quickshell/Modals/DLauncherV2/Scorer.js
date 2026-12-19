@@ -44,6 +44,81 @@ function preparedName(item) {
     return prepared;
 }
 
+// A keyword substring scores 150 (500 * 0.3), the least a typed query must
+// score to surface a launcher action (excluding weak fuzzy/typo noise).
+const minActionScore = 150;
+// Short 1-2 character prefixes ("wi", "bl") must never promote actions over apps.
+const minActionPromoteLength = 3;
+
+// Accepts a raw query or one SearchMatch.prepareQuery already prepared, so callers
+// that score many rows prepare it once.
+function prepareQuery(query) {
+    if (query !== null && typeof query === "object")
+        return query;
+    return SearchMatch.prepareQuery(query);
+}
+
+function textScore(item, query) {
+    query = prepareQuery(query);
+    if (!query.lower)
+        return 0;
+
+    var q = query.lower;
+    var best = SearchMatch.textScore(preparedName(item), query);
+
+    // An action's subtitle is its live state ("On", "Active"), not searchable text.
+    if (best === 0 && item.subtitle && item.type !== "action")
+        best = SearchMatch.lexicalScore(SearchMatch.prepareText(item.subtitle), query) * 0.5;
+
+    // For actions, let strong keyword matches (e.g. exact "wifi" for "Wi-Fi")
+    // beat a weak fuzzy/typo hit on the display title.
+    var checkKeywords = best === 0 || (item.type === "action" && best < SearchMatch.Tier.substring);
+    if (checkKeywords && item.keywords) {
+        for (var i = 0; i < item.keywords.length; i++) {
+            var keywordScore = SearchMatch.lexicalScore(SearchMatch.prepareText(item.keywords[i]), query) * 0.3;
+            if (keywordScore > best)
+                best = keywordScore;
+            if (item.type !== "action" && keywordScore > 0)
+                break;
+        }
+    }
+
+    if (best === 0 && item.data && item.data.genericName) {
+        var genericLower = item.data.genericName.toLowerCase();
+        if (genericLower.startsWith(q))
+            best = Weights.genericPrefix;
+        else if (genericLower.includes(q))
+            best = Weights.generic;
+    }
+
+    if (best === 0 && item.id && item.type === "app") {
+        var id = item.id.toLowerCase().replace(/\.desktop$/, "");
+        if (id.includes(q)) {
+            best = Weights.id;
+        }
+    }
+
+    return best;
+}
+
+function bestTextScore(items, query) {
+    query = prepareQuery(query);
+    var best = 0;
+    for (var i = 0; i < items.length; i++)
+        best = Math.max(best, textScore(items[i], query));
+    return best;
+}
+
+// Promote the actions section above apps only on an unambiguous, non-short query
+// where the best action strictly outscores every matching app.
+function actionsConfident(actionItems, rivalScore, query) {
+    query = prepareQuery(query);
+    if (!actionItems || actionItems.length === 0 || query.lower.length < minActionPromoteLength)
+        return false;
+    var top = bestTextScore(actionItems, query);
+    return top >= SearchMatch.Tier.wordStart && top > rivalScore;
+}
+
 function score(item, query, frecencyData) {
     var typeBonus = Weights.typeBonus[item.type] || 0;
 
@@ -52,43 +127,13 @@ function score(item, query, frecencyData) {
         return typeBonus + (usageCount * 100);
     }
 
-    var q = query.lower;
-    var textScore = SearchMatch.textScore(preparedName(item), query);
-
-    if (textScore === 0 && item.subtitle)
-        textScore = SearchMatch.lexicalScore(SearchMatch.prepareText(item.subtitle), query) * 0.5;
-
-    if (textScore === 0 && item.keywords) {
-        for (var i = 0; i < item.keywords.length; i++) {
-            var keywordScore = SearchMatch.lexicalScore(SearchMatch.prepareText(item.keywords[i]), query);
-            if (keywordScore > 0) {
-                textScore = keywordScore * 0.3;
-                break;
-            }
-        }
-    }
-
-    if (textScore === 0 && item.data && item.data.genericName) {
-        var genericLower = item.data.genericName.toLowerCase();
-        if (genericLower.startsWith(q))
-            textScore = Weights.genericPrefix;
-        else if (genericLower.includes(q))
-            textScore = Weights.generic;
-    }
-
-    if (textScore === 0 && item.id && item.type === "app") {
-        var id = item.id.toLowerCase().replace(/\.desktop$/, "");
-        if (id.includes(q)) {
-            textScore = Weights.id;
-        }
-    }
-
-    if (textScore === 0)
+    var matched = textScore(item, query);
+    if (matched === 0)
         return 0;
 
     var usageBonus = frecencyData ? Math.min(frecencyData.usageCount * 50, Weights.frecency) : 0;
 
-    return textScore + usageBonus + typeBonus;
+    return matched + usageBonus + typeBonus;
 }
 
 function scoreItems(items, query, getFrecencyFn) {
